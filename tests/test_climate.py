@@ -1,6 +1,7 @@
 """Tests for the Daikin Climate custom component."""
 
 from datetime import timedelta
+import importlib.util
 import json
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +16,7 @@ from pyiotdevice import (
 import pytest
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
+from custom_components.daikin_br import climate as climate_module
 from custom_components.daikin_br.climate import (
     SWING_COANDA,
     DaikinClimate,
@@ -29,12 +31,16 @@ from homeassistant.components.climate import (
     PRESET_NONE,
     SWING_OFF,
     SWING_VERTICAL,
+    ClimateEntity,
     HVACMode,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity import EntityPlatformState
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
 
 
 # pylint: disable=redefined-outer-name, too-few-public-methods
@@ -512,11 +518,11 @@ async def test_set_thing_state_success(hass: HomeAssistant, coordinator_climate)
     assert climate_entity.hvac_mode == HVACMode.COOL, (
         f"Expected HVACMode.COOL, got {climate_entity.hvac_mode}"
     )
-    assert climate_entity.target_temperature == 22, (
-        f"Expected target_temperature 22, got {climate_entity.target_temperature}"
+    assert climate_entity.native_target_temperature == 22, (
+        f"Expected target_temperature 22, got {climate_entity.native_target_temperature}"
     )
-    assert climate_entity.current_temperature == 23, (
-        f"Expected current_temperature 23, got {climate_entity.current_temperature}"
+    assert climate_entity.native_current_temperature == 23, (
+        f"Expected current_temperature 23, got {climate_entity.native_current_temperature}"
     )
     # For fan_mode, a value of 5 should map to "medium" according to your mapping.
     assert climate_entity.fan_mode == "medium", (
@@ -563,8 +569,8 @@ async def test_update_entity_properties(mock_config_entry) -> None:
     }
     climate_entity.update_entity_properties(status1)
     # Verify public properties via getters.
-    assert climate_entity.current_temperature == 23
-    assert climate_entity.target_temperature == 22
+    assert climate_entity.native_current_temperature == 23
+    assert climate_entity.native_target_temperature == 22
     assert climate_entity.power_state == 1
     assert climate_entity.hvac_mode == HVACMode.COOL
     assert climate_entity.fan_mode == "medium"
@@ -639,11 +645,11 @@ async def test_update_entity_properties_device_off(
     climate_entity.update_entity_properties(port_status)
 
     # Verify that the public properties reflect the expected state.
-    assert climate_entity.current_temperature == 23, (
-        f"Expected current_temperature 23, got {climate_entity.current_temperature}"
+    assert climate_entity.native_current_temperature == 23, (
+        f"Expected current_temperature 23, got {climate_entity.native_current_temperature}"
     )
-    assert climate_entity.target_temperature == 22, (
-        f"Expected target_temperature 22, got {climate_entity.target_temperature}"
+    assert climate_entity.native_target_temperature == 22, (
+        f"Expected target_temperature 22, got {climate_entity.native_target_temperature}"
     )
     assert climate_entity.power_state == 0, (
         f"Expected power_state 0, got {climate_entity.power_state}"
@@ -740,7 +746,7 @@ def test_target_temperature_property(
     climate_entity.update_entity_properties(dummy_status)
 
     # Assert that the public target_temperature property equals the expected value.
-    assert climate_entity.target_temperature == expected_temperature
+    assert climate_entity.native_target_temperature == expected_temperature
 
 
 @pytest.mark.parametrize(
@@ -800,10 +806,99 @@ def test_property_getters(mock_config_entry) -> None:
     assert climate_entity.translation_key == "daikin_ac"
     assert climate_entity.unique_id == "TEST_APN"
     assert climate_entity.name is None
-    assert climate_entity.temperature_unit == UnitOfTemperature.CELSIUS
+    unit_property = (
+        "native_temperature_unit"
+        if hasattr(ClimateEntity, "native_temperature_unit")
+        else "temperature_unit"
+    )
+    assert getattr(climate_entity, unit_property) == UnitOfTemperature.CELSIUS
     assert climate_entity.min_temp == 10.0
     assert climate_entity.max_temp == 32.0
     assert climate_entity.target_temperature_step == 1.0
+
+
+def test_temperature_api_compatibility(mock_config_entry, caplog) -> None:
+    """Only older Core versions should see legacy temperature overrides."""
+    # Import a fresh class so Core's deprecated override checks are also captured.
+    spec = importlib.util.spec_from_file_location(
+        "custom_components.daikin_br._climate_temperature_test",
+        climate_module.__file__,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    entity_class = module.DaikinClimate
+    entity = entity_class(mock_config_entry)
+    entity.async_write_ha_state = MagicMock()
+    native_api = hasattr(ClimateEntity, "native_temperature_unit")
+    for name in (
+        "temperature_unit",
+        "current_temperature",
+        "target_temperature",
+        "target_temperature_high",
+        "target_temperature_low",
+    ):
+        assert (name in entity_class.__dict__) is (
+            not native_api and name in ("current_temperature", "target_temperature")
+        )
+        assert (f"_attr_{name}" in entity_class.__dict__) is (
+            not native_api and name == "temperature_unit"
+        )
+        assert f"_attr_{name}" not in vars(entity)
+    entity.update_entity_properties(
+        {"port1": {"temperature": 22, "sensors": {"room_temp": 23}}}
+    )
+    assert entity.native_current_temperature == 23
+    assert entity.native_target_temperature == 22
+    if not native_api:
+        assert entity.current_temperature == 23
+        assert entity.target_temperature == 22
+        assert entity.temperature_unit == UnitOfTemperature.CELSIUS
+    assert not [
+        record for record in caplog.records if record.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.parametrize(
+    ("units", "current", "target", "minimum", "maximum"),
+    [(METRIC_SYSTEM, 23, 22, 18, 32), (US_CUSTOMARY_SYSTEM, 73, 72, 64, 90)],
+)
+def test_temperature_state_conversion(
+    hass, mock_config_entry, caplog, units, current, target, minimum, maximum
+) -> None:
+    """Core converts published state while device temperatures stay in Celsius."""
+    hass.config.units = units
+    entity = DaikinClimate(mock_config_entry)
+    entity.hass = hass
+    entity.entity_id = "climate.test_temperature"
+    entity.platform = MagicMock()
+    entity._platform_state = EntityPlatformState.ADDED
+    entity.update_entity_properties(
+        {
+            "port1": {
+                "power": 1,
+                "mode": 3,
+                "temperature": 22,
+                "sensors": {"room_temp": 23},
+            }
+        }
+    )
+    entity.async_write_ha_state()
+    state = hass.states.get(entity.entity_id)
+    assert state.attributes["current_temperature"] == current
+    assert state.attributes["temperature"] == target
+    assert state.attributes["min_temp"] == minimum
+    assert state.attributes["max_temp"] == maximum
+    assert state.attributes["target_temp_step"] == 1.0
+    if hasattr(ClimateEntity, "native_temperature_unit"):
+        assert state.attributes["temperature_unit"] == units.temperature_unit
+        assert entity.native_temperature_unit == UnitOfTemperature.CELSIUS
+    assert entity.native_current_temperature == 23
+    assert entity.native_target_temperature == 22
+    assert entity.min_temp == 18
+    assert entity.max_temp == 32
+    assert not [
+        record for record in caplog.records if record.levelno >= logging.WARNING
+    ]
 
 
 def test_device_info(mock_config_entry) -> None:
@@ -811,24 +906,15 @@ def test_device_info(mock_config_entry) -> None:
     # Create the DaikinClimate entity using the config entry fixture.
     climate_entity = DaikinClimate(mock_config_entry)
 
-    # Expected values based on our config entry data.
-    expected_identifiers = {(DOMAIN, "TEST_APN")}
-    expected_name = "TEST DEVICE"
-    expected_manufacturer = "Daikin"
-    expected_model = "Smart AC Series"
-    expected_sw_version = "1.0.0"
-
-    # Retrieve the device_info property.
-    device_info = climate_entity.device_info
-
-    # Instead of checking instance type (since DeviceInfo is a TypedDict),
-    # verify that device_info is a dict and contains the expected keys and values.
-    assert isinstance(device_info, dict)
-    assert device_info.get("identifiers") == expected_identifiers
-    assert device_info.get("name") == expected_name
-    assert device_info.get("manufacturer") == expected_manufacturer
-    assert device_info.get("model") == expected_model
-    assert device_info.get("sw_version") == expected_sw_version
+    # DeviceInfo constructs a dict on older Core and a dataclass on newer Core.
+    expected_device_info = DeviceInfo(
+        identifiers={(DOMAIN, "TEST_APN")},
+        name="TEST DEVICE",
+        manufacturer="Daikin",
+        model="Smart AC Series",
+        sw_version="1.0.0",
+    )
+    assert climate_entity.device_info == expected_device_info
 
 
 @pytest.mark.asyncio
@@ -986,7 +1072,7 @@ async def test_async_set_temperature_in_dry(
     climate_entity.set_thing_state.assert_not_called()
 
     # Assert that the target_temperature property returns the expected value.
-    assert climate_entity.target_temperature == 25
+    assert climate_entity.native_target_temperature == 25
 
 
 @pytest.mark.asyncio
@@ -1377,7 +1463,7 @@ async def test_periodic_poll_after_command(hass: HomeAssistant, coordinator_clim
     ):
         await coordinator_climate.set_thing_state('{"port1": {"temperature": 22}}')
 
-    assert coordinator_climate.target_temperature == 22
+    assert coordinator_climate.native_target_temperature == 22
     coordinator._update_method.assert_not_awaited()
     coordinator_climate.async_write_ha_state.reset_mock()
     async_fire_time_changed(
@@ -1388,8 +1474,8 @@ async def test_periodic_poll_after_command(hass: HomeAssistant, coordinator_clim
     coordinator._update_method.assert_awaited_once()
     assert coordinator.data is polled_status
     assert coordinator_climate.hvac_mode == HVACMode.AUTO
-    assert coordinator_climate.target_temperature == 25
-    assert coordinator_climate.current_temperature == 26
+    assert coordinator_climate.native_target_temperature == 25
+    assert coordinator_climate.native_current_temperature == 26
     assert coordinator_climate.fan_mode == "low"
     assert coordinator_climate.swing_mode == SWING_VERTICAL
     assert coordinator_climate.preset_mode == PRESET_BOOST
@@ -1408,8 +1494,8 @@ async def test_command_partial_response_uses_existing_defaults(coordinator_clima
 
     assert coordinator_climate.coordinator.data is response
     assert coordinator_climate.hvac_mode == HVACMode.AUTO
-    assert coordinator_climate.target_temperature == 24
-    assert coordinator_climate.current_temperature is None
+    assert coordinator_climate.native_target_temperature == 24
+    assert coordinator_climate.native_current_temperature is None
     assert coordinator_climate.fan_mode == "auto"
     assert coordinator_climate.swing_mode == SWING_OFF
     assert coordinator_climate.preset_mode == PRESET_NONE

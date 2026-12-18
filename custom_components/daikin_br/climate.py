@@ -96,6 +96,11 @@ class DaikinClimate(DaikinEntity, ClimateEntity):
     """Representation of an Daikin Climate device."""
 
     _attr_name = None
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+
+    # Core before 2026.11 reads the legacy unit attribute.
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        _attr_temperature_unit = _attr_native_temperature_unit
 
     def __init__(self, config_entry: DaikinConfigEntry) -> None:
         """Initialize the climate device."""
@@ -126,7 +131,6 @@ class DaikinClimate(DaikinEntity, ClimateEntity):
         )
         self._unique_id = str(device_data.get("device_apn", ""))
         self._power_state = 0  # default is Off
-        self._attr_temperature_unit = UnitOfTemperature.CELSIUS
         self._hvac_mode = HVACMode.OFF
         self._target_temperature = None
         self._current_temperature = None
@@ -203,19 +207,19 @@ class DaikinClimate(DaikinEntity, ClimateEntity):
         return self._attr_supported_features
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the current temperature."""
         return self._current_temperature
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the temperature we try to reach."""
         return self._target_temperature
 
-    @property
-    def temperature_unit(self) -> str:
-        """Return the unit of measurement."""
-        return self._attr_temperature_unit
+    # Do not override deprecated properties on Core 2026.11 and later.
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
 
     @property
     def fan_modes(self) -> list[str]:
